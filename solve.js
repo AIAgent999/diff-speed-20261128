@@ -2,9 +2,12 @@
 // Same answers as the reference on every input; faster by:
 //  - lines interned to integer ids (one shared Map per case), so every
 //    comparison in the search is an int compare, not a string compare;
+//    the split parts serve as the lines directly, with a line's bare /
+//    newline-terminated status carried in its id's low bit;
 //  - Myers's greedy search over Int32Arrays, with the trace stored in one
 //    flat compact array (row d holds d+1 entries) instead of jsdiff's
-//    per-step path objects;
+//    per-step path objects, and the search buffers shared by all of a
+//    case's segments instead of allocated per segment;
 //  - backtracking that recomputes each step's move from the trace, so no
 //    per-step history objects are ever built.
 // The patch formatting is the reference's own logic, kept verbatim in
@@ -15,14 +18,36 @@ const DELETE = '-';
 const INSERT = '+';
 const CONTEXT = 3;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
+/**
+ * One pass over a text: its lines and their interned ids, sharing the
+ * case's id Map with the other text. The split parts are the lines without
+ * their "\n"; a line's id is 2 * (the id of its text) + 1 when the line is
+ * newline-terminated and 2 * (the id of its text) when it is the text's
+ * bare last line — so a bare last line never equals the same text with a
+ * newline, exactly as the reference's with-"\n" lines keep them apart.
+ * Ids are assigned in first-appearance order, old text first, as before;
+ * only the encoding changed. `bare` says the last line has no newline.
+ */
+function scan(text, ids) {
   const parts = text.split('\n');
-  const lines = [];
   const last = parts.length - 1;
-  for (let i = 0; i < last; i++) lines.push(parts[i] + '\n');
-  if (parts[last] !== '') lines.push(parts[last]);
-  return lines;
+  const bare = parts[last] !== '';
+  const n = bare ? last + 1 : last;
+  parts.length = n;
+  const A = new Int32Array(n);
+  for (let li = 0; li < last; li++) {
+    const s = parts[li];
+    let id = ids.get(s);
+    if (id === undefined) { id = ids.size; ids.set(s, id); }
+    A[li] = id * 2 + 1;
+  }
+  if (bare) {
+    const s = parts[last];
+    let id = ids.get(s);
+    if (id === undefined) { id = ids.size; ids.set(s, id); }
+    A[last] = id * 2;
+  }
+  return { lines: parts, A, bare };
 }
 
 
@@ -39,29 +64,29 @@ const ANCHOR_MIN = 40;
  * validation harness (validate.mjs) checks that against the oracle on
  * many generated sets before this ships.
  */
-function anchoredRuns(A, B) {
+function anchoredRuns(A, B, numIds, S) {
   const n = A.length;
   const m = B.length;
-  if (n === 0 || m === 0) return myersRuns(A, B);
-  // Occurrence counts in each text (for uniqueness tests).
-  const cntA = new Map();
-  for (let i = 0; i < n; i++) cntA.set(A[i], (cntA.get(A[i]) || 0) + 1);
-  const cntB = new Map();
-  for (let j = 0; j < m; j++) cntB.set(B[j], (cntB.get(B[j]) || 0) + 1);
-  // Positions in B of lines occurring exactly once there (seeds).
-  const posB = new Map();
+  if (n === 0 || m === 0) return myersRuns(A, B, S);
+  // Occurrence counts in each text (for uniqueness tests), indexed by id.
+  const cntA = new Int32Array(numIds);
+  for (let i = 0; i < n; i++) cntA[A[i]]++;
+  const cntB = new Int32Array(numIds);
+  for (let j = 0; j < m; j++) cntB[B[j]]++;
+  // Positions in B of lines occurring exactly once there (seeds), -1 else.
+  const posB = new Int32Array(numIds).fill(-1);
   for (let j = 0; j < m; j++) {
     const id = B[j];
-    if (cntB.get(id) === 1) posB.set(id, j);
+    if (cntB[id] === 1) posB[id] = j;
   }
-  const uniqueBoth = (id) => cntA.get(id) === 1 && cntB.get(id) === 1;
+  const uniqueBoth = (id) => cntA[id] === 1 && cntB[id] === 1;
   const coveredA = new Uint8Array(n);
   const coveredB = new Uint8Array(m);
   const anchors = []; // [aStart, bStart, len], in increasing order
   for (let i = 0; i < n; i++) {
     if (coveredA[i]) continue;
-    const p = posB.get(A[i]);
-    if (p === undefined) continue;
+    const p = posB[A[i]];
+    if (p === -1) continue;
     let a0 = i, b0 = p;
     while (a0 > 0 && b0 > 0 && !coveredA[a0 - 1] && !coveredB[b0 - 1] && A[a0 - 1] === B[b0 - 1]) { a0--; b0--; }
     let a1 = i + 1, b1 = p + 1;
@@ -79,7 +104,7 @@ function anchoredRuns(A, B) {
       coveredB.fill(1, b0, b1);
     }
   }
-  if (anchors.length === 0) return myersRuns(A, B);
+  if (anchors.length === 0) return myersRuns(A, B, S);
   const runs = [];
   const push = (kind, count) => {
     if (count <= 0) return;
@@ -89,11 +114,11 @@ function anchoredRuns(A, B) {
   };
   let pa = 0, pb = 0;
   for (const [a0, b0, len] of anchors) {
-    for (const r of myersRuns(A.subarray(pa, a0), B.subarray(pb, b0))) push(r.kind, r.count);
+    for (const r of myersRuns(A.subarray(pa, a0), B.subarray(pb, b0), S)) push(r.kind, r.count);
     push(KEEP, len);
     pa = a0 + len; pb = b0 + len;
   }
-  for (const r of myersRuns(A.subarray(pa, n), B.subarray(pb, m))) push(r.kind, r.count);
+  for (const r of myersRuns(A.subarray(pa, n), B.subarray(pb, m), S)) push(r.kind, r.count);
   return runs;
 }
 
@@ -105,28 +130,31 @@ function anchoredRuns(A, B) {
  * deletion wins; no move past either text's end; every equal run followed
  * as far as it goes; the first path to reach both ends is the script.
  */
-function myersRuns(A, B) {
+function myersRuns(A, B, S) {
   const n = A.length;
   const m = B.length;
   if (n === 0 && m === 0) return [];
   const maxD = n + m;
   const off = maxD + 1;
+  // Scratch shared by every segment of the case (allocated once in run):
   // V[k] = x (old lines consumed) of the furthest point on diagonal k
-  // after the current d, -1 when no path reaches that diagonal.
-  const V = new Int32Array(2 * maxD + 3).fill(-1);
+  // after the current d, -1 when no path reaches that diagonal. V is never
+  // cleared: a row reads only slots the previous row wrote, plus the two
+  // edge slots, which are reset to -1 before each row — stale values from
+  // earlier segments sit in slots no row ever reads.
+  const V = S.V;
   // Trace: row d holds d+1 entries (k = -d, -d+2, ..., d), at rowStart[d] + (k + d) / 2.
-  let traceCap = 1 << 12; // entries; grows by doubling (segments are tiny)
-  let trace = new Int32Array(traceCap);
-  const rowStart = new Int32Array(maxD + 2);
-  let rowEnd = 0; // entries used so far
+  let trace = S.trace;
+  const rowStart = S.rowStart;
+  let rowEnd = 0; // entries used so far (reset per segment)
   const ensureTrace = (need) => {
-    if (need <= traceCap) return;
-    let nc = traceCap;
+    if (need <= trace.length) return;
+    let nc = trace.length;
     while (nc < need) nc *= 2;
     const nt = new Int32Array(nc);
     nt.set(trace.subarray(0, rowEnd));
     trace = nt;
-    traceCap = nc;
+    S.trace = nt;
   };
 
   // d = 0: the initial snake from (0, 0).
@@ -145,6 +173,8 @@ function myersRuns(A, B) {
     outer: for (let d = 1; d <= maxD; d++) {
       rowStart[d] = rowEnd;
       ensureTrace(rowEnd + d + 1);
+      V[off - d - 1] = -1; // edge slots: the only reads not written by
+      V[off + d + 1] = -1; // the previous row (see the scratch note above)
       let vi = off - d; // V index of diagonal k; advances by 2 per step
       let ti = rowEnd; // trace index; advances by 1 per step
       for (let k = -d; k <= d; k += 2) {
@@ -218,9 +248,11 @@ function myersRuns(A, B) {
   return runs;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, line) {
-  return line.endsWith('\n') ? op + line : op + line + '\n%\n';
+/** Push one output line onto `out` as separate pieces (the final join
+ * assembles them): op, the line's text, and its newline — plus a "%" line
+ * for the text's bare last line, which has no newline of its own. */
+function pushWritten(out, op, line, bare) {
+  out.push(op, line, bare ? '\n%\n' : '\n');
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
@@ -228,36 +260,32 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const a = tokenize(input.old);
-  const b = tokenize(input.new);
+  // Tokenize and intern in one pass per text (one Map per case, shared by
+  // both texts; ids assigned in first-appearance order, old text first).
+  const ids = new Map();
+  const sa = scan(input.old, ids);
+  const sb = scan(input.new, ids);
+  const a = sa.lines;
+  const b = sb.lines;
+  const A = sa.A;
+  const B = sb.A;
   const n = a.length;
   const m = b.length;
-
-  // Intern lines to ids (one Map per case, shared by both texts).
-  const ids = new Map();
-  const A = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    const s = a[i];
-    let id = ids.get(s);
-    if (id === undefined) { id = ids.size; ids.set(s, id); }
-    A[i] = id;
-  }
-  const B = new Int32Array(m);
-  for (let i = 0; i < m; i++) {
-    const s = b[i];
-    let id = ids.get(s);
-    if (id === undefined) { id = ids.size; ids.set(s, id); }
-    B[i] = id;
-  }
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
+  // One scratch for all of the case's segment searches (see myersRuns).
+  const S = {
+    V: new Int32Array(2 * (n + m) + 3),
+    rowStart: new Int32Array(n + m + 2),
+    trace: new Int32Array(1 << 12),
+  };
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...anchoredRuns(A.subarray(prefix, n - suffix), B.subarray(prefix, m - suffix)));
+  runs.push(...anchoredRuns(A.subarray(prefix, n - suffix), B.subarray(prefix, m - suffix), ids.size * 2, S));
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
@@ -308,12 +336,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written(KEEP, a[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written(DELETE, a[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written(INSERT, b[c.p + i]));
+      for (; at < c.o; at++) pushWritten(out, KEEP, a[at], sa.bare && at === n - 1);
+      for (let i = 0; i < c.dels; i++) pushWritten(out, DELETE, a[c.o + i], sa.bare && c.o + i === n - 1);
+      for (let i = 0; i < c.ins; i++) pushWritten(out, INSERT, b[c.p + i], sb.bare && c.p + i === m - 1);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written(KEEP, a[at]));
+    for (; at < oldEnd; at++) pushWritten(out, KEEP, a[at], sa.bare && at === n - 1);
   }
   return out.join('');
 }
