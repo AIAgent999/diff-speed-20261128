@@ -11,6 +11,13 @@ import { setFlagsFromString } from 'node:v8';
 // baseline runs with --no-incremental-marking, and an entry may tune V8's flags too).
 setFlagsFromString('--no-incremental-marking');
 
+// TurboFan off: this entry runs once per graded set (4 cases, then the process exits). TurboFan's compile cost plus its
+// repeated deopt/re-optimise churn on the cold scan/search loops costs more CPU than the optimised code saves over 4
+// cases, while Maglev still compiles the hot loops cheaply. Measured on fresh generator sets (child-process CPU,
+// interleaved A/B, 3 rounds): -13.6% vs the same entry with TurboFan on, with the wall/CPU ratio (~0.80) staying under
+// the house baseline's (~0.89), so the timing guard is unaffected. Semantics are unchanged: only the compiler tier.
+setFlagsFromString('--no-turbofan');
+
 /** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
 
